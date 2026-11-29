@@ -32,6 +32,7 @@ Hardcover is the only store. The app saves nothing to disk.
 | `BIND_ADDR` | `127.0.0.1:3000` | |
 | `CATALOG_TTL_SECS` | `21600` (6 h) | How long each author's book list is cached |
 | `NOT_FOR_ME_LIST` | `Not for me` | Name of the Hardcover list that holds Not-for-me books |
+| `HARDCOVER_BURST` | `10` | Your plan's burst limit (15 on Supporter) |
 | `HARDCOVER_API_URL` | Hardcover's endpoint | For the mock server |
 | `RUST_LOG` | `author_tracker=info,tower_http=info` | |
 
@@ -74,11 +75,22 @@ in Hardcover's apps shows up the next time you load a page here. After you press
 app reads the entry back from Hardcover and draws what Hardcover actually has. This matters
 because Hardcover sometimes reports a write as timed out when it actually landed.
 
-Rate limits: Hardcover allows 60 requests a minute, bursts of 10 and 5,000 a day on the free plan.
-Every top-level GraphQL field counts as one request. A page view costs 2–4 requests when the
-cache is warm. A button press costs about 5–7: read the entry and list, look up the list (for Not
-for me), write, and read both back. A cold
-Upcoming page costs one extra request per 10 followed authors.
+Rate limits: Hardcover allows bursts of 10 requests, refilling at one a second (60 a minute), and
+5,000 a day on the free plan. Every top-level GraphQL field counts as one request, and nested
+fields are free. So the app reads all your own data in one query nested under `me`, and uses what
+each write returns instead of reading the book back.
+
+| | Requests (warm cache) |
+|---|---|
+| Upcoming page, calendar feed | 2 |
+| Author page | 1 |
+| Read or Want | 2 (3 if the book was on the Not-for-me list) |
+| Not for me | 2 (+1 the first time, to create the list; +1 to drop a Want entry) |
+
+A cold catalog costs one more request per 10 followed authors. The app keeps its own count of
+Hardcover's bucket. When a request would go over, it waits up to 10 seconds instead of being
+refused. A short refusal from Hardcover (other apps share your allowance) is waited out and retried
+once.
 
 ## Behaviour to know about
 
@@ -115,12 +127,14 @@ HARDCOVER_API_URL=http://127.0.0.1:4000/ HARDCOVER_TOKEN=test-token cargo run
 Layout:
 
 - `src/hardcover.rs`: GraphQL client and every query/mutation.
-- `src/catalog.rs`: the catalog cache.
+- `src/catalog.rs`: the catalog cache (books, author names and photos).
+- `src/ratelimit.rs`: request costs and the local copy of Hardcover's rate-limit bucket.
 - `src/app.rs`: routes and handlers.
 - `src/views.rs`: HTML via [maud](https://maud.lambda.xyz), server-rendered.
 - `src/ics.rs`: the calendar feed.
 - `static/app.css`: plain CSS. Light and dark follow the system setting.
-- `static/app.js`: about 40 lines that update one book row in place when you press a button.
+- `static/app.js`: about 50 lines that update one book row in place when you press a button, one
+  press per row at a time.
   Without it, the forms post normally and the page reloads.
 
 The queries follow Hardcover's [API docs](https://docs.hardcover.app) and

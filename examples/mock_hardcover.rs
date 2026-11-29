@@ -4,12 +4,16 @@
 //!
 //!     cargo run --example mock_hardcover            # listens on 127.0.0.1:4000
 //!     HARDCOVER_API_URL=http://127.0.0.1:4000 HARDCOVER_TOKEN=test-token cargo run
+//!
+//! It counts rate-limit units the way Hardcover does (one per top-level
+//! field), so tests can check what each page and button costs.
 
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use author_tracker::ratelimit::query_cost;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -65,8 +69,16 @@ pub struct Mock {
     pub next_id: i64,
     /// Operation name -> times called.
     pub calls: HashMap<String, usize>,
+    /// Rate-limit units spent by requests that were answered.
+    pub units: u32,
     /// When set, every request answers with this status and body.
     pub fail_with: Option<(u16, Value)>,
+    /// When set, the next request is refused with `429` and this
+    /// `Retry-After`, then the setting clears.
+    pub throttle_next: Option<u64>,
+    /// Writes land but their replies leave out what was stored, as when a
+    /// reply is lost.
+    pub omit_write_replies: bool,
 }
 
 pub type Shared = Arc<Mutex<Mock>>;
@@ -190,7 +202,10 @@ pub fn seeded(today: NaiveDate) -> Shared {
         }],
         next_id: 9000,
         calls: HashMap::new(),
+        units: 0,
         fail_with: None,
+        throttle_next: None,
+        omit_write_replies: false,
     };
     for e in [
         MockEntry {
@@ -312,10 +327,21 @@ async fn graphql(
         }
         return resp;
     }
+    if let Some(secs) = m.throttle_next.take() {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "Throttled"})),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert("retry-after", secs.to_string().parse().unwrap());
+        return resp;
+    }
     let query = body["query"].as_str().unwrap_or_default();
     let vars = &body["variables"];
     let op = op_name(query);
     *m.calls.entry(op.clone()).or_default() += 1;
+    m.units += query_cost(query);
 
     let data = match op.as_str() {
         "Me" => json!({"me": [{"id": ME}]}),
@@ -385,7 +411,10 @@ async fn graphql(
             json!({"books": list})
         }
         "Library" | "AuthorState" => {
-            assert_eq!(vars["me"], ME);
+            assert!(
+                query.contains("me {"),
+                "your data is read nested under `me`"
+            );
             let want = ids(&vars["ids"]);
             let rows: Vec<Value> = m
                 .entries
@@ -394,24 +423,31 @@ async fn graphql(
                 .map(entry_json)
                 .collect();
             let name = vars["list"].as_str().expect("list name");
-            let listed: Vec<Value> = m
-                .list_books
-                .iter()
-                .filter(|lb| want.contains(&lb.book_id))
-                .filter(|lb| m.lists.iter().any(|l| l.id == lb.list_id && l.name == name))
-                .map(|lb| json!({"id": lb.id, "book_id": lb.book_id}))
-                .collect();
-            if op == "Library" {
-                json!({"user_books": rows, "list_books": listed})
-            } else {
-                let a = vars["a"].as_i64().unwrap();
-                json!({
-                    "authors_by_pk": m.authors.contains_key(&a).then(|| author_json(&m, a)),
-                    "follows": if m.follows.contains(&a) { vec![json!({"id": 1})] } else { vec![] },
-                    "user_books": rows,
-                    "list_books": listed,
+            let mut lists: Vec<&MockList> = m.lists.iter().filter(|l| l.name == name).collect();
+            lists.sort_by_key(|l| l.id);
+            let lists: Vec<Value> = lists
+                .into_iter()
+                .map(|l| {
+                    let rows: Vec<Value> = m
+                        .list_books
+                        .iter()
+                        .filter(|lb| lb.list_id == l.id && want.contains(&lb.book_id))
+                        .map(|lb| json!({"id": lb.id, "book_id": lb.book_id}))
+                        .collect();
+                    json!({"id": l.id, "list_books": rows})
                 })
+                .collect();
+            let mut me = json!({"user_books": rows, "lists": lists});
+            if op == "AuthorState" {
+                assert_eq!(vars["me"], ME);
+                let a = vars["a"].as_i64().unwrap();
+                me["follows"] = if m.follows.contains(&a) {
+                    json!([{"id": 1}])
+                } else {
+                    json!([])
+                };
             }
+            json!({"me": [me]})
         }
         "Add" => {
             let id = m.next_id;
@@ -429,7 +465,8 @@ async fn graphql(
                     read_count,
                 },
             );
-            json!({"insert_user_book": {"id": id, "error": null}})
+            let stored = (!m.omit_write_replies).then(|| entry_json(&m.entries[&id]));
+            json!({"insert_user_book": {"id": id, "error": null, "user_book": stored}})
         }
         "SetStatus" => {
             let id = vars["id"].as_i64().unwrap();
@@ -440,27 +477,14 @@ async fn graphql(
                     if s == 3 {
                         e.read_count = e.read_count.max(1);
                     }
-                    json!({"update_user_book": {"id": id, "error": null}})
+                    let stored = entry_json(e);
+                    let stored = (!m.omit_write_replies).then_some(stored);
+                    json!({"update_user_book": {"id": id, "error": null, "user_book": stored}})
                 }
-                None => json!({"update_user_book": {"id": null, "error": "not found"}}),
+                None => {
+                    json!({"update_user_book": {"id": null, "error": "not found", "user_book": null}})
+                }
             }
-        }
-        "NotForMeList" => {
-            assert_eq!(vars["me"], ME);
-            let name = vars["name"].as_str().unwrap();
-            let mut found: Vec<i64> = m
-                .lists
-                .iter()
-                .filter(|l| l.name == name)
-                .map(|l| l.id)
-                .collect();
-            found.sort();
-            let found: Vec<Value> = found
-                .into_iter()
-                .take(1)
-                .map(|id| json!({"id": id}))
-                .collect();
-            json!({"lists": found})
         }
         "CreateList" => {
             let id = m.take_id();

@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use author_tracker::app::{Config, router};
 use author_tracker::hardcover::{DEFAULT_API_URL, DEFAULT_NOT_FOR_ME_LIST};
+use author_tracker::ratelimit::DEFAULT_CAPACITY;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
@@ -29,12 +30,18 @@ async fn main() {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_NOT_FOR_ME_LIST.into());
+    let rate_burst: u32 = std::env::var("HARDCOVER_BURST")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|b| *b > 0)
+        .unwrap_or(DEFAULT_CAPACITY as u32);
 
     let app = router(Config {
         api_url,
         token,
         catalog_ttl: Duration::from_secs(ttl_secs),
         not_for_me_list,
+        rate_burst,
     })
     .layer(CompressionLayer::new())
     .layer(TraceLayer::new_for_http());

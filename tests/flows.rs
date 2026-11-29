@@ -25,6 +25,8 @@ async fn start(token: &str) -> Harness {
         token: token.into(),
         catalog_ttl: Duration::from_secs(3600),
         not_for_me_list: "Not for me".into(),
+        // High enough that tests never wait for rate-limit tokens.
+        rate_burst: 10_000,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -72,6 +74,11 @@ impl Harness {
             .get("location")
             .map(|v| v.to_str().unwrap().to_string());
         (r.status().as_u16(), r.text().await.unwrap(), loc)
+    }
+
+    /// Rate-limit units spent since the last call.
+    fn take_units(&self) -> u32 {
+        std::mem::take(&mut self.mock.lock().unwrap().units)
     }
 
     fn calls(&self, op: &str) -> usize {
@@ -314,6 +321,117 @@ async fn old_ignored_status_shows_as_not_for_me_and_clears() {
     .await;
     assert_eq!(h.status_of(105), None);
     assert!(!h.not_for_me(105));
+}
+
+#[tokio::test]
+async fn pages_and_presses_stay_cheap() {
+    let h = start("test-token").await;
+    // Warm the catalog and the cached user id.
+    h.get("/").await;
+    h.get("/authors/1").await;
+    h.take_units();
+
+    h.get("/").await;
+    assert_eq!(h.take_units(), 2, "Upcoming: follows + your data");
+    h.get("/authors/1").await;
+    assert_eq!(h.take_units(), 1, "Author page: your data, follow included");
+
+    let press = |book: &'static str, action: &'static str| {
+        let path = format!("/books/{book}/status");
+        let h = &h;
+        async move {
+            let (code, frag, _) = h
+                .post(
+                    &path,
+                    &[("action", action), ("return_to", "/authors/1")],
+                    true,
+                )
+                .await;
+            assert_eq!(code, 200, "{frag}");
+            assert!(frag.starts_with("<li"), "{frag}");
+            assert!(!frag.contains("row-error"), "{frag}");
+            frag
+        }
+    };
+    press("102", "read").await;
+    assert_eq!(h.take_units(), 2, "Read, new entry: read + insert");
+    assert_eq!(h.status_of(102), Some(3));
+    let frag = press("104", "read").await;
+    assert_eq!(h.take_units(), 2, "Read, existing entry: read + update");
+    assert!(
+        frag.contains(r#"class="st st-read" aria-pressed="true""#),
+        "{frag}"
+    );
+    press("105", "ignore").await;
+    assert_eq!(h.take_units(), 2, "Not for me, list exists: read + add");
+    let frag = press("105", "want").await;
+    assert_eq!(
+        h.take_units(),
+        3,
+        "Want from Not for me: read + insert + unlist"
+    );
+    assert!(frag.contains(r#"value="clear""#), "{frag}");
+    assert!(!h.not_for_me(105));
+}
+
+#[tokio::test]
+async fn a_lost_write_reply_is_read_back() {
+    let h = start("test-token").await;
+    h.get("/authors/1").await;
+    h.mock.lock().unwrap().omit_write_replies = true;
+    let before = h.calls("Library");
+    let (code, frag, _) = h
+        .post(
+            "/books/105/status",
+            &[("action", "want"), ("return_to", "/authors/1")],
+            true,
+        )
+        .await;
+    assert_eq!(code, 200);
+    assert_eq!(h.calls("Library"), before + 2, "read, then read back");
+    assert!(
+        frag.contains(r#"value="clear""#),
+        "drawn from the read-back: {frag}"
+    );
+}
+
+#[tokio::test]
+async fn short_throttles_are_waited_out() {
+    let h = start("test-token").await;
+    h.mock.lock().unwrap().throttle_next = Some(1);
+    let started = std::time::Instant::now();
+    let (code, html) = h.get("/authors").await;
+    assert_eq!(code, 200, "{html}");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn failed_presses_answer_plain_text_not_a_page() {
+    let h = start("test-token").await;
+    h.get("/authors/1").await;
+    h.mock.lock().unwrap().fail_with = Some((
+        429,
+        serde_json::json!({"error": "Too Many Requests", "message": "slow down"}),
+    ));
+    let r = h
+        .http
+        .post(format!("{}/books/105/status", h.base))
+        .header("sec-fetch-site", "same-origin")
+        .header("x-requested-with", "fetch")
+        .form(&[("action", "read"), ("return_to", "/authors/1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 429);
+    assert!(
+        r.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    let body = r.text().await.unwrap();
+    assert!(body.contains("Try again in 17 seconds"), "{body}");
+    assert!(!body.contains('<'), "{body}");
 }
 
 #[tokio::test]

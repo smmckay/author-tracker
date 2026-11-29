@@ -6,17 +6,22 @@
 //! me" (membership of one of your lists, by name), and the catalog itself.
 //!
 //! Every top-level field in a request costs one unit of the rate limit
-//! (60/minute, bursts of 10, 5,000/day on the free plan), so queries here
-//! keep to one or two top-level fields each.
+//! (60/minute, bursts of 10, 5,000/day on the free plan) and nested fields
+//! are free, so your own data is read in one query nested under `me`, and
+//! writes return what they stored instead of being read back. Requests wait
+//! for the local [`Budget`] rather than run into Hardcover's limit.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
+
+use crate::ratelimit::{Budget, query_cost};
 
 pub const DEFAULT_API_URL: &str = "https://api.hardcover.app/v1/graphql";
 
@@ -29,6 +34,10 @@ pub const DEFAULT_NOT_FOR_ME_LIST: &str = "Not for me";
 
 /// `privacy_setting_id` for a list only you can see.
 const PRIVATE: i64 = 3;
+
+/// Longest a request waits for rate-limit tokens, locally or after a 429,
+/// before giving up and showing the rate-limit error.
+const MAX_WAIT: Duration = Duration::from_secs(10);
 
 /// Hardcover's reading statuses (`user_book_statuses`). This app never sets
 /// `Ignored` (it hides the book on Hardcover), but still honours it as "Not
@@ -157,11 +166,13 @@ pub struct UserBook {
 
 /// Your own data for a set of books: library entries and "Not for me"
 /// list membership, both keyed by book id.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Library {
     pub entries: HashMap<i64, UserBook>,
     /// Book id -> `list_books` row id on the "Not for me" list.
     pub listed: HashMap<i64, i64>,
+    /// The "Not for me" list, if you have one yet.
+    pub list_id: Option<i64>,
 }
 
 impl Library {
@@ -180,14 +191,21 @@ impl Library {
         self.entries.contains_key(&book_id) || self.listed.contains_key(&book_id)
     }
 
-    fn from_raw(entries: Vec<RawUserBook>, listed: Vec<RawListBook>) -> Self {
+    fn from_me(me: RawMe) -> Self {
         Self {
-            entries: entries
+            entries: me
+                .user_books
                 .into_iter()
                 .map(RawUserBook::into_user_book)
                 .map(|e| (e.book_id, e))
                 .collect(),
-            listed: listed.into_iter().map(|l| (l.book_id, l.id)).collect(),
+            listed: me
+                .lists
+                .iter()
+                .flat_map(|l| &l.list_books)
+                .map(|lb| (lb.book_id, lb.id))
+                .collect(),
+            list_id: me.lists.first().map(|l| l.id),
         }
     }
 }
@@ -198,10 +216,13 @@ pub struct Client {
     auth: String,
     me: OnceCell<i64>,
     not_for_me_list: String,
+    budget: Mutex<Budget>,
 }
 
 impl Client {
-    pub fn new(url: String, token: &str, not_for_me_list: &str) -> Self {
+    /// `burst` is your plan's burst limit (10 on the free plan); Hardcover's
+    /// replies correct it if it's set too high.
+    pub fn new(url: String, token: &str, not_for_me_list: &str, burst: u32) -> Self {
         let token = token.trim();
         let auth = if token.to_ascii_lowercase().starts_with("bearer ") {
             token.to_string()
@@ -223,15 +244,54 @@ impl Client {
             auth,
             me: OnceCell::new(),
             not_for_me_list: not_for_me_list.trim().to_string(),
+            budget: Mutex::new(Budget::new(f64::from(burst), Instant::now())),
         }
     }
 
+    /// Sends one GraphQL request, first waiting for rate-limit tokens. A
+    /// `429` with a short `Retry-After` is waited out and retried once;
+    /// a refused request did nothing, so retrying a mutation is safe.
     async fn gql<T: DeserializeOwned>(&self, query: &str, variables: Value) -> Result<T> {
+        let cost = query_cost(query);
+        let body = json!({ "query": query, "variables": variables });
+        let mut retried = false;
+        loop {
+            let wait = self
+                .budget
+                .lock()
+                .unwrap()
+                .take(cost, Instant::now(), MAX_WAIT)
+                .map_err(|w| Error::RateLimited(w.as_secs_f64().ceil() as u64))?;
+            if !wait.is_zero() {
+                tracing::debug!(?wait, cost, "waiting for rate-limit tokens");
+                tokio::time::sleep(wait).await;
+            }
+            match self.send(&body).await {
+                Err(Error::RateLimited(secs)) => {
+                    self.budget.lock().unwrap().exhausted(Instant::now());
+                    let after = Duration::from_secs(secs);
+                    if retried || after > MAX_WAIT {
+                        return Err(Error::RateLimited(secs));
+                    }
+                    tracing::info!(secs, "rate limited by Hardcover; retrying once");
+                    retried = true;
+                    tokio::time::sleep(after).await;
+                }
+                Err(e) => return Err(e),
+                Ok(data) => {
+                    return serde_json::from_value(data).map_err(|e| Error::Decode(e.to_string()));
+                }
+            }
+        }
+    }
+
+    /// One attempt, returning the response's `data`.
+    async fn send(&self, body: &Value) -> Result<Value> {
         let resp = self
             .http
             .post(&self.url)
             .header("authorization", &self.auth)
-            .json(&json!({ "query": query, "variables": variables }))
+            .json(body)
             .send()
             .await
             .map_err(|e| {
@@ -243,11 +303,18 @@ impl Client {
             })?;
 
         let status = resp.status();
-        let retry_after = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
+        let header = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<f64>().ok())
+        };
+        let retry_after = header("retry-after").map(|s| s.max(0.0).ceil() as u64);
+        self.budget.lock().unwrap().observe(
+            header("x-ratelimit-limit"),
+            header("x-ratelimit-remaining"),
+            Instant::now(),
+        );
         let body = resp
             .text()
             .await
@@ -297,8 +364,7 @@ impl Client {
                 .join("; ");
             return Err(Error::Api(msg));
         }
-        let data = parsed.get("data").cloned().unwrap_or(Value::Null);
-        serde_json::from_value(data).map_err(|e| Error::Decode(e.to_string()))
+        Ok(parsed.get("data").cloned().unwrap_or(Value::Null))
     }
 
     /// The token owner's user id. Fetched once per process.
@@ -488,74 +554,56 @@ impl Client {
         Ok(out)
     }
 
-    /// The caller's library entries and "Not for me" list membership for
-    /// the given books (two rate-limit units). Never cached: both change
-    /// through Hardcover's own apps too.
+    /// Your library entries and "Not for me" list membership for the given
+    /// books. Read through `me`, so it costs one rate-limit unit. Never
+    /// cached: both change through Hardcover's own apps too.
     pub async fn library(&self, book_ids: &[i64]) -> Result<Library> {
         if book_ids.is_empty() {
             return Ok(Library::default());
         }
-        let me = self.me().await?;
         #[derive(Deserialize)]
         struct D {
-            user_books: Vec<RawUserBook>,
-            list_books: Vec<RawListBook>,
+            me: Vec<RawMe>,
         }
         let d: D = self
             .gql(
                 &format!(
-                    "query Library($me: Int!, $ids: [Int!]!, $list: String!) {{
-                       user_books(where: {{user_id: {{_eq: $me}}, book_id: {{_in: $ids}}}}) {{
-                         {USER_BOOK_FIELDS}
-                       }}
-                       {LISTED_BOOKS}
+                    "query Library($ids: [Int!]!, $list: String!) {{
+                       me {{ {MY_BOOKS} }}
                      }}"
                 ),
-                json!({ "me": me, "ids": book_ids, "list": self.not_for_me_list }),
+                json!({ "ids": book_ids, "list": self.not_for_me_list }),
             )
             .await?;
-        Ok(Library::from_raw(d.user_books, d.list_books))
+        let me = d.me.into_iter().next().ok_or_else(no_me)?;
+        Ok(Library::from_me(me))
     }
 
-    /// The author, whether the caller follows them, and the caller's own
-    /// data for the given books, in one request (four rate-limit units).
-    pub async fn author_page_state(
-        &self,
-        author_id: i64,
-        book_ids: &[i64],
-    ) -> Result<(Option<AuthorSummary>, bool, Library)> {
+    /// Whether you follow the author, and your data for their books, in
+    /// one rate-limit unit.
+    pub async fn author_state(&self, author_id: i64, book_ids: &[i64]) -> Result<(bool, Library)> {
         let me = self.me().await?;
         #[derive(Deserialize)]
         struct D {
-            authors_by_pk: Option<RawAuthor>,
-            follows: Vec<IdOnly>,
-            user_books: Vec<RawUserBook>,
-            list_books: Vec<RawListBook>,
+            me: Vec<RawMe>,
         }
         let d: D = self
             .gql(
                 &format!(
-                    "query AuthorState($me: Int!, $me64: bigint!, $a: Int!, $a64: bigint!, $ids: [Int!]!, $list: String!) {{
-                       authors_by_pk(id: $a) {{ {AUTHOR_FIELDS} }}
-                       follows(where: {{user_id: {{_eq: $me64}}, followable_type: {{_eq: \"Author\"}},
-                                       followable_id: {{_eq: $a64}}}}, limit: 1) {{ id }}
-                       user_books(where: {{user_id: {{_eq: $me}}, book_id: {{_in: $ids}}}}) {{
-                         {USER_BOOK_FIELDS}
+                    "query AuthorState($ids: [Int!]!, $list: String!, $me: bigint!, $a: bigint!) {{
+                       me {{
+                         {MY_BOOKS}
+                         follows(where: {{user_id: {{_eq: $me}}, followable_type: {{_eq: \"Author\"}},
+                                         followable_id: {{_eq: $a}}}}, limit: 1) {{ id }}
                        }}
-                       {LISTED_BOOKS}
                      }}"
                 ),
-                json!({
-                    "me": me, "me64": me, "a": author_id, "a64": author_id,
-                    "ids": book_ids, "list": self.not_for_me_list,
-                }),
+                json!({ "ids": book_ids, "list": self.not_for_me_list, "me": me, "a": author_id }),
             )
             .await?;
-        Ok((
-            d.authors_by_pk.map(RawAuthor::into_summary),
-            !d.follows.is_empty(),
-            Library::from_raw(d.user_books, d.list_books),
-        ))
+        let me = d.me.into_iter().next().ok_or_else(no_me)?;
+        let following = !me.follows.is_empty();
+        Ok((following, Library::from_me(me)))
     }
 
     /// One book's catalog data, for redrawing a single row after a change.
@@ -582,64 +630,58 @@ impl Client {
         Ok(d.books.into_iter().next().map(RawBook::into_book))
     }
 
-    pub async fn add_user_book(&self, book_id: i64, status: Status) -> Result<()> {
+    /// Adds the book to your library. Returns the entry as Hardcover stored
+    /// it, or `None` when the reply left it out.
+    pub async fn add_user_book(&self, book_id: i64, status: Status) -> Result<Option<UserBook>> {
         #[derive(Deserialize)]
         struct D {
-            insert_user_book: Option<MutResult>,
+            insert_user_book: Option<RawWritten>,
         }
         let d: D = self
             .gql(
-                "mutation Add($b: Int!, $s: Int!) {
-                   insert_user_book(object: {book_id: $b, status_id: $s}) { id error }
-                 }",
+                &format!(
+                    "mutation Add($b: Int!, $s: Int!) {{
+                       insert_user_book(object: {{book_id: $b, status_id: $s}}) {{
+                         error user_book {{ {USER_BOOK_FIELDS} }}
+                       }}
+                     }}"
+                ),
                 json!({ "b": book_id, "s": status.id() }),
             )
             .await?;
-        d.insert_user_book.unwrap_or_default().check()
+        RawWritten::finish(d.insert_user_book)
     }
 
-    pub async fn set_user_book_status(&self, user_book_id: i64, status: Status) -> Result<()> {
+    /// Changes an entry's status. Returns the entry as Hardcover stored it,
+    /// or `None` when the reply left it out.
+    pub async fn set_user_book_status(
+        &self,
+        user_book_id: i64,
+        status: Status,
+    ) -> Result<Option<UserBook>> {
         #[derive(Deserialize)]
         struct D {
-            update_user_book: Option<MutResult>,
+            update_user_book: Option<RawWritten>,
         }
         let d: D = self
             .gql(
-                "mutation SetStatus($id: Int!, $s: Int!) {
-                   update_user_book(id: $id, object: {status_id: $s}) { id error }
-                 }",
+                &format!(
+                    "mutation SetStatus($id: Int!, $s: Int!) {{
+                       update_user_book(id: $id, object: {{status_id: $s}}) {{
+                         error user_book {{ {USER_BOOK_FIELDS} }}
+                       }}
+                     }}"
+                ),
                 json!({ "id": user_book_id, "s": status.id() }),
             )
             .await?;
-        d.update_user_book.unwrap_or_default().check()
+        RawWritten::finish(d.update_user_book)
     }
 
-    /// The id of your "Not for me" list, creating it (private) if `create`
-    /// is set and you have none. Looked up by name on every call, so a list
-    /// renamed or deleted on Hardcover is noticed.
-    pub async fn not_for_me_list_id(&self, create: bool) -> Result<Option<i64>> {
-        let me = self.me().await?;
+    /// Creates your private "Not for me" list and returns its id.
+    pub async fn create_not_for_me_list(&self) -> Result<i64> {
         #[derive(Deserialize)]
-        struct Found {
-            lists: Vec<IdOnly>,
-        }
-        let d: Found = self
-            .gql(
-                "query NotForMeList($me: Int!, $name: String!) {
-                   lists(where: {user_id: {_eq: $me}, name: {_eq: $name}},
-                         order_by: {id: asc}, limit: 1) { id }
-                 }",
-                json!({ "me": me, "name": self.not_for_me_list }),
-            )
-            .await?;
-        if let Some(l) = d.lists.first() {
-            return Ok(Some(l.id));
-        }
-        if !create {
-            return Ok(None);
-        }
-        #[derive(Deserialize)]
-        struct Created {
+        struct D {
             insert_list: Option<ListCreated>,
         }
         #[derive(Deserialize)]
@@ -648,7 +690,7 @@ impl Client {
             #[serde(default)]
             errors: Option<Vec<String>>,
         }
-        let d: Created = self
+        let d: D = self
             .gql(
                 "mutation CreateList($name: String!, $desc: String!, $privacy: Int!) {
                    insert_list(object: {name: $name, description: $desc,
@@ -661,23 +703,16 @@ impl Client {
                 }),
             )
             .await?;
-        let created = d.insert_list.ok_or_else(|| {
-            Error::Api(format!(
-                "Hardcover did not create the “{}” list",
-                self.not_for_me_list
-            ))
-        })?;
-        match (created.id, created.errors.unwrap_or_default()) {
-            (_, errors) if !errors.is_empty() => Err(Error::Api(errors.join("; "))),
-            (Some(id), _) => Ok(Some(id)),
-            (None, _) => Err(Error::Api(format!(
-                "Hardcover did not create the “{}” list",
-                self.not_for_me_list
-            ))),
+        let created = d.insert_list.ok_or_else(|| self.list_error("create"))?;
+        let errors = created.errors.unwrap_or_default();
+        if !errors.is_empty() {
+            return Err(Error::Api(errors.join("; ")));
         }
+        created.id.ok_or_else(|| self.list_error("create"))
     }
 
-    pub async fn add_to_list(&self, list_id: i64, book_id: i64) -> Result<()> {
+    /// Adds the book to the list and returns the new `list_books` row id.
+    pub async fn add_to_list(&self, list_id: i64, book_id: i64) -> Result<i64> {
         #[derive(Deserialize)]
         struct D {
             insert_list_book: Option<IdMaybe>,
@@ -690,13 +725,9 @@ impl Client {
                 json!({ "l": list_id, "b": book_id }),
             )
             .await?;
-        match d.insert_list_book.and_then(|r| r.id) {
-            Some(_) => Ok(()),
-            None => Err(Error::Api(format!(
-                "Hardcover did not add the book to “{}”",
-                self.not_for_me_list
-            ))),
-        }
+        d.insert_list_book
+            .and_then(|r| r.id)
+            .ok_or_else(|| self.list_error("add the book to"))
     }
 
     pub async fn remove_from_list(&self, list_book_id: i64) -> Result<()> {
@@ -712,11 +743,15 @@ impl Client {
             .await?;
         match d.delete_list_book.and_then(|r| r.id) {
             Some(_) => Ok(()),
-            None => Err(Error::Api(format!(
-                "Hardcover did not remove the book from “{}”",
-                self.not_for_me_list
-            ))),
+            None => Err(self.list_error("remove the book from")),
         }
+    }
+
+    fn list_error(&self, what: &str) -> Error {
+        Error::Api(format!(
+            "Hardcover did not {what} the “{}” list",
+            self.not_for_me_list
+        ))
     }
 
     pub async fn remove_user_book(&self, user_book_id: i64) -> Result<()> {
@@ -750,10 +785,25 @@ const AUTHOR_ROLE_FILTER: &str = r#"contributable_type: {_eq: "Book"}, _or: [{co
 
 const AUTHOR_FIELDS: &str = "id name slug books_count image { url }";
 
-const USER_BOOK_FIELDS: &str = "id book_id status_id rating has_review private_notes read_count";
+macro_rules! user_book_fields {
+    () => {
+        "id book_id status_id rating has_review private_notes read_count"
+    };
+}
 
-/// Your "Not for me" list's rows for `$ids`. Expects `$me`, `$ids`, `$list`.
-const LISTED_BOOKS: &str = "list_books(where: {book_id: {_in: $ids}, list: {user_id: {_eq: $me}, name: {_eq: $list}}}) { id book_id }";
+const USER_BOOK_FIELDS: &str = user_book_fields!();
+
+/// Your entries and "Not for me" list rows for `$ids`, nested in `me`.
+/// Expects `$ids` and `$list`.
+const MY_BOOKS: &str = concat!(
+    "user_books(where: {book_id: {_in: $ids}}) { ",
+    user_book_fields!(),
+    " } lists(where: {name: {_eq: $list}}, order_by: {id: asc}) { id list_books(where: {book_id: {_in: $ids}}) { id book_id } }"
+);
+
+fn no_me() -> Error {
+    Error::Decode("`me` returned no user".into())
+}
 
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
@@ -777,6 +827,40 @@ struct IdMaybe {
 struct RawListBook {
     id: i64,
     book_id: i64,
+}
+
+#[derive(Deserialize)]
+struct RawList {
+    id: i64,
+    #[serde(default)]
+    list_books: Vec<RawListBook>,
+}
+
+#[derive(Deserialize)]
+struct RawMe {
+    #[serde(default)]
+    user_books: Vec<RawUserBook>,
+    #[serde(default)]
+    lists: Vec<RawList>,
+    #[serde(default)]
+    follows: Vec<IdOnly>,
+}
+
+/// The reply to a library write.
+#[derive(Deserialize)]
+struct RawWritten {
+    error: Option<String>,
+    user_book: Option<RawUserBook>,
+}
+
+impl RawWritten {
+    fn finish(w: Option<Self>) -> Result<Option<UserBook>> {
+        let Some(w) = w else { return Ok(None) };
+        match w.error {
+            Some(e) if !e.is_empty() => Err(Error::Api(e)),
+            _ => Ok(w.user_book.map(RawUserBook::into_user_book)),
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
