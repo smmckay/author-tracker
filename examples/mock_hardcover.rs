@@ -40,11 +40,28 @@ pub struct MockEntry {
     pub read_count: i64,
 }
 
+#[derive(Clone)]
+pub struct MockList {
+    pub id: i64,
+    pub name: String,
+    pub privacy_setting_id: i64,
+}
+
+#[derive(Clone)]
+pub struct MockListBook {
+    pub id: i64,
+    pub list_id: i64,
+    pub book_id: i64,
+}
+
 pub struct Mock {
     pub authors: BTreeMap<i64, String>,
     pub books: Vec<MockBook>,
     pub follows: HashSet<i64>,
     pub entries: HashMap<i64, MockEntry>,
+    /// All of them belong to `ME`.
+    pub lists: Vec<MockList>,
+    pub list_books: Vec<MockListBook>,
     pub next_id: i64,
     /// Operation name -> times called.
     pub calls: HashMap<String, usize>,
@@ -161,6 +178,16 @@ pub fn seeded(today: NaiveDate) -> Shared {
         ],
         follows: HashSet::from([1, 2]),
         entries: HashMap::new(),
+        lists: vec![MockList {
+            id: 700,
+            name: "Not for me".into(),
+            privacy_setting_id: 3,
+        }],
+        list_books: vec![MockListBook {
+            id: 801,
+            list_id: 700,
+            book_id: 202,
+        }],
         next_id: 9000,
         calls: HashMap::new(),
         fail_with: None,
@@ -180,17 +207,31 @@ pub fn seeded(today: NaiveDate) -> Shared {
             rating: None,
             read_count: 0,
         },
-        MockEntry {
-            id: 503,
-            book_id: 202,
-            status_id: 6,
-            rating: None,
-            read_count: 0,
-        },
     ] {
         m.entries.insert(e.id, e);
     }
     Arc::new(Mutex::new(m))
+}
+
+impl Mock {
+    /// Books on lists with this name.
+    pub fn listed(&self, name: &str) -> Vec<i64> {
+        self.list_books
+            .iter()
+            .filter(|lb| {
+                self.lists
+                    .iter()
+                    .any(|l| l.id == lb.list_id && l.name == name)
+            })
+            .map(|lb| lb.book_id)
+            .collect()
+    }
+
+    fn take_id(&mut self) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
 }
 
 pub fn router(state: Shared) -> Router {
@@ -352,14 +393,23 @@ async fn graphql(
                 .filter(|e| want.contains(&e.book_id))
                 .map(entry_json)
                 .collect();
+            let name = vars["list"].as_str().expect("list name");
+            let listed: Vec<Value> = m
+                .list_books
+                .iter()
+                .filter(|lb| want.contains(&lb.book_id))
+                .filter(|lb| m.lists.iter().any(|l| l.id == lb.list_id && l.name == name))
+                .map(|lb| json!({"id": lb.id, "book_id": lb.book_id}))
+                .collect();
             if op == "Library" {
-                json!({"user_books": rows})
+                json!({"user_books": rows, "list_books": listed})
             } else {
                 let a = vars["a"].as_i64().unwrap();
                 json!({
                     "authors_by_pk": m.authors.contains_key(&a).then(|| author_json(&m, a)),
                     "follows": if m.follows.contains(&a) { vec![json!({"id": 1})] } else { vec![] },
                     "user_books": rows,
+                    "list_books": listed,
                 })
             }
         }
@@ -394,6 +444,53 @@ async fn graphql(
                 }
                 None => json!({"update_user_book": {"id": null, "error": "not found"}}),
             }
+        }
+        "NotForMeList" => {
+            assert_eq!(vars["me"], ME);
+            let name = vars["name"].as_str().unwrap();
+            let mut found: Vec<i64> = m
+                .lists
+                .iter()
+                .filter(|l| l.name == name)
+                .map(|l| l.id)
+                .collect();
+            found.sort();
+            let found: Vec<Value> = found
+                .into_iter()
+                .take(1)
+                .map(|id| json!({"id": id}))
+                .collect();
+            json!({"lists": found})
+        }
+        "CreateList" => {
+            let id = m.take_id();
+            m.lists.push(MockList {
+                id,
+                name: vars["name"].as_str().unwrap().into(),
+                privacy_setting_id: vars["privacy"].as_i64().unwrap(),
+            });
+            json!({"insert_list": {"id": id, "errors": null}})
+        }
+        "AddToList" => {
+            let list_id = vars["l"].as_i64().unwrap();
+            let book_id = vars["b"].as_i64().unwrap();
+            if !m.lists.iter().any(|l| l.id == list_id) {
+                return Json(json!({"errors": [{"message": "list not found"}]})).into_response();
+            }
+            let id = m.take_id();
+            m.list_books.push(MockListBook {
+                id,
+                list_id,
+                book_id,
+            });
+            json!({"insert_list_book": {"id": id}})
+        }
+        "RemoveFromList" => {
+            let id = vars["id"].as_i64().unwrap();
+            let before = m.list_books.len();
+            m.list_books.retain(|lb| lb.id != id);
+            let gone = (m.list_books.len() < before).then_some(id);
+            json!({"delete_list_book": {"id": gone, "list_id": null}})
         }
         "Remove" => {
             let id = vars["id"].as_i64().unwrap();

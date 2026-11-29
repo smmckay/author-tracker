@@ -11,14 +11,14 @@ Hardcover is the only store. The app saves nothing to disk.
 | Follow an author | `follows` row, `followable_type: "Author"` (shows on Hardcover too) |
 | Read | status 3 *Read* |
 | Want | status 1 *Want to Read* |
-| Not for me | status 6 *Ignored* |
+| Not for me | on your private list named *Not for me* (no status) |
 | Reading / Paused / DNF set elsewhere | shown as a label; the Upcoming page treats them like Want |
 
 ## Running it
 
 1. Create a token at <https://hardcover.app/account/api>. It needs these scopes:
-   `read:me:content`, `read:catalog`, `read:library`, `write:library`, `read:social`,
-   `write:social`. Tokens expire on the date you pick, so set a reminder.
+   `read:me:content`, `read:catalog`, `read:library`, `write:library`, `read:lists`,
+   `write:lists`, `read:social`, `write:social`. Tokens expire on the date you pick, so set a reminder.
 2. Build and run:
 
    ```sh
@@ -31,6 +31,7 @@ Hardcover is the only store. The app saves nothing to disk.
 | `HARDCOVER_TOKEN` | (required) | With or without the `Bearer ` prefix |
 | `BIND_ADDR` | `127.0.0.1:3000` | |
 | `CATALOG_TTL_SECS` | `21600` (6 h) | How long each author's book list is cached |
+| `NOT_FOR_ME_LIST` | `Not for me` | Name of the Hardcover list that holds Not-for-me books |
 | `HARDCOVER_API_URL` | Hardcover's endpoint | For the mock server |
 | `RUST_LOG` | `author_tracker=info,tower_http=info` | |
 
@@ -67,25 +68,36 @@ Restart=on-failure
 Only catalog data is cached: which books each author wrote, their dates, covers and series. It
 lives in memory for `CATALOG_TTL_SECS`, and the "Re-check Hardcover" links clear it.
 
-Your own data is read from Hardcover on every page load: follows and statuses. A change you make
+Your own data is read from Hardcover on every page load: follows, statuses and what's on the
+Not-for-me list. A change you make
 in Hardcover's apps shows up the next time you load a page here. After you press a button, the
 app reads the entry back from Hardcover and draws what Hardcover actually has. This matters
 because Hardcover sometimes reports a write as timed out when it actually landed.
 
 Rate limits: Hardcover allows 60 requests a minute, bursts of 10 and 5,000 a day on the free plan.
-Every top-level GraphQL field counts as one request. A page view costs 1–3 requests when the
-cache is warm. A button press costs about 3: read the entry, write it, read it back. A cold
+Every top-level GraphQL field counts as one request. A page view costs 2–4 requests when the
+cache is warm. A button press costs about 5–7: read the entry and list, look up the list (for Not
+for me), write, and read both back. A cold
 Upcoming page costs one extra request per 10 followed authors.
 
 ## Behaviour to know about
 
 - **Marking a book Read in Hardcover records a finished read dated today.** That's Hardcover's
   behaviour for status 3, not this app's. To backdate a read, set the date on Hardcover.
-- **"Not for me" uses Hardcover's Ignored status.** Hardcover describes it as hiding the book on
-  the site. Hardcover's own UI may not let you set or clear it, so undo it here by pressing the button again.
-- **Clearing never deletes history.** Pressing an active Want or Not-for-me button removes the book
-  from your Hardcover library, but only if the entry has no rating, review, notes or reading
-  history. An active Read button does nothing.
+- **"Not for me" is a list, not a status.** The first press creates a private list named
+  `NOT_FOR_ME_LIST` in your Hardcover account. Books on it aren't hidden anywhere on Hardcover, and
+  you can add or remove books there too. Hardcover finds the list by name, so if you rename the list
+  on Hardcover, rename it here too.
+- **The three buttons stay exclusive.** Not for me drops a plain Want entry from your library.
+  Read or Want takes the book off the list. A Read book, or a Want book with a rating, notes or
+  history, keeps its status when you add it to the list. On the Upcoming page and in the calendar,
+  the list wins.
+- **Older Ignored books still count.** A book with Hardcover's Ignored status (status 6) shows
+  as Not for me. Pressing the button again clears that status. This app never sets Ignored.
+- **Clearing never deletes history.** Pressing an active Want button removes the book from your
+  Hardcover library, but only if the entry has no rating, review, notes or reading history.
+  Pressing an active Not-for-me button takes the book off the list. An active Read button does
+  nothing.
 - Status changes can appear in your Hardcover activity and journal the same way they do when you
   make them in Hardcover's own apps.
 - Release dates are only as good as Hardcover's data. Books often show up there late, and dates

@@ -24,6 +24,7 @@ async fn start(token: &str) -> Harness {
         api_url: mock_url,
         token: token.into(),
         catalog_ttl: Duration::from_secs(3600),
+        not_for_me_list: "Not for me".into(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -86,6 +87,14 @@ impl Harness {
             .find(|e| e.book_id == book_id)
             .map(|e| e.status_id)
     }
+
+    fn not_for_me(&self, book_id: i64) -> bool {
+        self.mock
+            .lock()
+            .unwrap()
+            .listed("Not for me")
+            .contains(&book_id)
+    }
 }
 
 #[tokio::test]
@@ -94,8 +103,8 @@ async fn upcoming_page_splits_list_and_unsorted() {
     let (code, html) = h.get("/").await;
     assert_eq!(code, 200, "{html}");
     // On the list: Salt and Signal (Want). Not sorted: The Lantern Year,
-    // the year-only book. Not shown: A Map of Small Rivers (Not interested)
-    // and every published book.
+    // the year-only book. Not shown: A Map of Small Rivers (on the Not for
+    // me list) and every published book.
     let list = html.split("Not sorted yet").next().unwrap();
     assert!(list.contains("Salt and Signal"));
     assert!(!list.contains("The Lantern Year"));
@@ -124,7 +133,8 @@ async fn catalog_is_cached_but_statuses_are_not() {
         "statuses are read on every upcoming page load"
     );
 
-    // A change made in another Hardcover app shows on the next load.
+    // A change made in another Hardcover app shows on the next load. An
+    // Ignored status (from before the list) still counts as Not for me.
     {
         let mut m = h.mock.lock().unwrap();
         let e = m.entries.get_mut(&502).unwrap();
@@ -173,14 +183,28 @@ async fn status_buttons_add_change_and_clear() {
     assert!(frag.contains(r#"value="clear""#), "active Want now clears");
     assert_eq!(h.status_of(105), Some(1));
 
-    // Change it.
+    // Not for me: onto the list, and the plain Want entry goes.
+    let (_, frag, _) = h
+        .post(
+            "/books/105/status",
+            &[("action", "ignore"), ("return_to", "/authors/1")],
+            true,
+        )
+        .await;
+    assert!(h.not_for_me(105));
+    assert_eq!(h.status_of(105), None, "Ignored status is never set");
+    assert!(frag.contains(r#"value="unignore""#), "{frag}");
+    assert!(frag.contains("book dim"), "{frag}");
+
+    // Want again takes it off the list.
     h.post(
         "/books/105/status",
-        &[("action", "ignore"), ("return_to", "/authors/1")],
+        &[("action", "want"), ("return_to", "/authors/1")],
         true,
     )
     .await;
-    assert_eq!(h.status_of(105), Some(6));
+    assert!(!h.not_for_me(105));
+    assert_eq!(h.status_of(105), Some(1));
 
     // Clear it (no user data, so it is removed).
     let (_, frag, _) = h
@@ -193,6 +217,24 @@ async fn status_buttons_add_change_and_clear() {
     assert_eq!(h.status_of(105), None);
     assert!(!frag.contains("row-error"));
 
+    // Not for me, then un-press it.
+    h.post(
+        "/books/105/status",
+        &[("action", "ignore"), ("return_to", "/authors/1")],
+        true,
+    )
+    .await;
+    let (_, frag, _) = h
+        .post(
+            "/books/105/status",
+            &[("action", "unignore"), ("return_to", "/authors/1")],
+            true,
+        )
+        .await;
+    assert!(!h.not_for_me(105));
+    assert_eq!(h.status_of(105), None);
+    assert!(frag.contains(r#"value="ignore""#), "{frag}");
+
     // Without JavaScript: a redirect back.
     let (code, _, loc) = h
         .post(
@@ -204,6 +246,74 @@ async fn status_buttons_add_change_and_clear() {
     assert_eq!(code, 303);
     assert_eq!(loc.as_deref(), Some("/authors/1"));
     assert_eq!(h.status_of(102), Some(3));
+}
+
+#[tokio::test]
+async fn not_for_me_list_is_created_private_when_missing() {
+    let h = start("test-token").await;
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.lists.clear();
+        m.list_books.clear();
+    }
+    let (_, html) = h.get("/").await;
+    assert!(html.contains("A Map of Small Rivers"), "unlisted again");
+
+    h.post(
+        "/books/202/status",
+        &[("action", "ignore"), ("return_to", "/")],
+        true,
+    )
+    .await;
+    assert_eq!(h.calls("CreateList"), 1);
+    {
+        let m = h.mock.lock().unwrap();
+        assert_eq!(m.lists.len(), 1);
+        assert_eq!(m.lists[0].name, "Not for me");
+        assert_eq!(m.lists[0].privacy_setting_id, 3, "private");
+    }
+    assert!(h.not_for_me(202));
+
+    // The next one reuses the list.
+    h.post(
+        "/books/105/status",
+        &[("action", "ignore"), ("return_to", "/")],
+        true,
+    )
+    .await;
+    assert_eq!(h.calls("CreateList"), 1);
+    assert!(h.not_for_me(105));
+    let (_, html) = h.get("/").await;
+    assert!(!html.contains("A Map of Small Rivers"));
+    assert!(!html.contains("The Lantern Year"));
+}
+
+#[tokio::test]
+async fn old_ignored_status_shows_as_not_for_me_and_clears() {
+    let h = start("test-token").await;
+    h.mock.lock().unwrap().entries.insert(
+        600,
+        mock::MockEntry {
+            id: 600,
+            book_id: 105,
+            status_id: 6,
+            rating: None,
+            read_count: 0,
+        },
+    );
+    let (_, html) = h.get("/authors/1").await;
+    let row = html.split(r#"id="book-105""#).nth(1).unwrap();
+    let row = row.split("</li>").next().unwrap();
+    assert!(row.contains(r#"value="unignore""#), "{row}");
+
+    h.post(
+        "/books/105/status",
+        &[("action", "unignore"), ("return_to", "/authors/1")],
+        true,
+    )
+    .await;
+    assert_eq!(h.status_of(105), None);
+    assert!(!h.not_for_me(105));
 }
 
 #[tokio::test]

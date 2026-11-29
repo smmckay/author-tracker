@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use author_tracker::app::{Config, router};
-use author_tracker::hardcover::DEFAULT_API_URL;
+use author_tracker::hardcover::{DEFAULT_API_URL, DEFAULT_NOT_FOR_ME_LIST};
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
@@ -25,11 +25,16 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(6 * 60 * 60);
+    let not_for_me_list = std::env::var("NOT_FOR_ME_LIST")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_NOT_FOR_ME_LIST.into());
 
     let app = router(Config {
         api_url,
         token,
         catalog_ttl: Duration::from_secs(ttl_secs),
+        not_for_me_list,
     })
     .layer(CompressionLayer::new())
     .layer(TraceLayer::new_for_http());

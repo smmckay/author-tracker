@@ -2,12 +2,14 @@
 //!
 //! Hardcover is the source of truth for everything: which authors are
 //! followed (`follows` rows with `followable_type: "Author"`), the reading
-//! status of each book (`user_books.status_id`), and the catalog itself.
+//! status of each book (`user_books.status_id`), which books are "Not for
+//! me" (membership of one of your lists, by name), and the catalog itself.
 //!
 //! Every top-level field in a request costs one unit of the rate limit
 //! (60/minute, bursts of 10, 5,000/day on the free plan), so queries here
 //! keep to one or two top-level fields each.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::NaiveDate;
@@ -22,7 +24,15 @@ pub const DEFAULT_API_URL: &str = "https://api.hardcover.app/v1/graphql";
 /// at 1,000 rows per request.
 const BOOKS_PAGE: i64 = 500;
 
-/// Hardcover's reading statuses (`user_book_statuses`).
+/// Name of the list that holds "Not for me" books, unless configured.
+pub const DEFAULT_NOT_FOR_ME_LIST: &str = "Not for me";
+
+/// `privacy_setting_id` for a list only you can see.
+const PRIVATE: i64 = 3;
+
+/// Hardcover's reading statuses (`user_book_statuses`). This app never sets
+/// `Ignored` (it hides the book on Hardcover), but still honours it as "Not
+/// for me" on books marked that way before the list existed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     WantToRead,
@@ -145,15 +155,53 @@ pub struct UserBook {
     pub has_user_data: bool,
 }
 
+/// Your own data for a set of books: library entries and "Not for me"
+/// list membership, both keyed by book id.
+#[derive(Debug, Default)]
+pub struct Library {
+    pub entries: HashMap<i64, UserBook>,
+    /// Book id -> `list_books` row id on the "Not for me" list.
+    pub listed: HashMap<i64, i64>,
+}
+
+impl Library {
+    pub fn entry(&self, book_id: i64) -> Option<&UserBook> {
+        self.entries.get(&book_id)
+    }
+
+    /// On the "Not for me" list, or marked Ignored before the list was used.
+    pub fn not_for_me(&self, book_id: i64) -> bool {
+        self.listed.contains_key(&book_id)
+            || self.entry(book_id).and_then(|e| e.status) == Some(Status::Ignored)
+    }
+
+    /// True when you have done anything at all with the book.
+    pub fn knows(&self, book_id: i64) -> bool {
+        self.entries.contains_key(&book_id) || self.listed.contains_key(&book_id)
+    }
+
+    fn from_raw(entries: Vec<RawUserBook>, listed: Vec<RawListBook>) -> Self {
+        Self {
+            entries: entries
+                .into_iter()
+                .map(RawUserBook::into_user_book)
+                .map(|e| (e.book_id, e))
+                .collect(),
+            listed: listed.into_iter().map(|l| (l.book_id, l.id)).collect(),
+        }
+    }
+}
+
 pub struct Client {
     http: reqwest::Client,
     url: String,
     auth: String,
     me: OnceCell<i64>,
+    not_for_me_list: String,
 }
 
 impl Client {
-    pub fn new(url: String, token: &str) -> Self {
+    pub fn new(url: String, token: &str, not_for_me_list: &str) -> Self {
         let token = token.trim();
         let auth = if token.to_ascii_lowercase().starts_with("bearer ") {
             token.to_string()
@@ -174,6 +222,7 @@ impl Client {
             url,
             auth,
             me: OnceCell::new(),
+            not_for_me_list: not_for_me_list.trim().to_string(),
         }
     }
 
@@ -439,77 +488,74 @@ impl Client {
         Ok(out)
     }
 
-    /// The caller's library entries for the given books. Never cached:
-    /// statuses change through Hardcover's own apps too.
-    pub async fn user_books(&self, book_ids: &[i64]) -> Result<Vec<UserBook>> {
+    /// The caller's library entries and "Not for me" list membership for
+    /// the given books (two rate-limit units). Never cached: both change
+    /// through Hardcover's own apps too.
+    pub async fn library(&self, book_ids: &[i64]) -> Result<Library> {
         if book_ids.is_empty() {
-            return Ok(vec![]);
+            return Ok(Library::default());
         }
         let me = self.me().await?;
         #[derive(Deserialize)]
         struct D {
             user_books: Vec<RawUserBook>,
+            list_books: Vec<RawListBook>,
         }
         let d: D = self
             .gql(
                 &format!(
-                    "query Library($me: Int!, $ids: [Int!]!) {{
+                    "query Library($me: Int!, $ids: [Int!]!, $list: String!) {{
                        user_books(where: {{user_id: {{_eq: $me}}, book_id: {{_in: $ids}}}}) {{
                          {USER_BOOK_FIELDS}
                        }}
+                       {LISTED_BOOKS}
                      }}"
                 ),
-                json!({ "me": me, "ids": book_ids }),
+                json!({ "me": me, "ids": book_ids, "list": self.not_for_me_list }),
             )
             .await?;
-        Ok(d.user_books
-            .into_iter()
-            .map(RawUserBook::into_user_book)
-            .collect())
+        Ok(Library::from_raw(d.user_books, d.list_books))
     }
 
-    /// The author, whether the caller follows them, and the caller's library
-    /// entries for the given books, in one request (three rate-limit units).
+    /// The author, whether the caller follows them, and the caller's own
+    /// data for the given books, in one request (four rate-limit units).
     pub async fn author_page_state(
         &self,
         author_id: i64,
         book_ids: &[i64],
-    ) -> Result<(Option<AuthorSummary>, bool, Vec<UserBook>)> {
+    ) -> Result<(Option<AuthorSummary>, bool, Library)> {
         let me = self.me().await?;
         #[derive(Deserialize)]
         struct D {
             authors_by_pk: Option<RawAuthor>,
             follows: Vec<IdOnly>,
             user_books: Vec<RawUserBook>,
+            list_books: Vec<RawListBook>,
         }
         let d: D = self
             .gql(
                 &format!(
-                    "query AuthorState($me: Int!, $me64: bigint!, $a: Int!, $a64: bigint!, $ids: [Int!]!) {{
+                    "query AuthorState($me: Int!, $me64: bigint!, $a: Int!, $a64: bigint!, $ids: [Int!]!, $list: String!) {{
                        authors_by_pk(id: $a) {{ {AUTHOR_FIELDS} }}
                        follows(where: {{user_id: {{_eq: $me64}}, followable_type: {{_eq: \"Author\"}},
                                        followable_id: {{_eq: $a64}}}}, limit: 1) {{ id }}
                        user_books(where: {{user_id: {{_eq: $me}}, book_id: {{_in: $ids}}}}) {{
                          {USER_BOOK_FIELDS}
                        }}
+                       {LISTED_BOOKS}
                      }}"
                 ),
-                json!({ "me": me, "me64": me, "a": author_id, "a64": author_id, "ids": book_ids }),
+                json!({
+                    "me": me, "me64": me, "a": author_id, "a64": author_id,
+                    "ids": book_ids, "list": self.not_for_me_list,
+                }),
             )
             .await?;
         Ok((
             d.authors_by_pk.map(RawAuthor::into_summary),
             !d.follows.is_empty(),
-            d.user_books
-                .into_iter()
-                .map(RawUserBook::into_user_book)
-                .collect(),
+            Library::from_raw(d.user_books, d.list_books),
         ))
-    }
-
-    /// The caller's library entry for one book, if any.
-    pub async fn user_book_for(&self, book_id: i64) -> Result<Option<UserBook>> {
-        Ok(self.user_books(&[book_id]).await?.into_iter().next())
     }
 
     /// One book's catalog data, for redrawing a single row after a change.
@@ -568,6 +614,111 @@ impl Client {
         d.update_user_book.unwrap_or_default().check()
     }
 
+    /// The id of your "Not for me" list, creating it (private) if `create`
+    /// is set and you have none. Looked up by name on every call, so a list
+    /// renamed or deleted on Hardcover is noticed.
+    pub async fn not_for_me_list_id(&self, create: bool) -> Result<Option<i64>> {
+        let me = self.me().await?;
+        #[derive(Deserialize)]
+        struct Found {
+            lists: Vec<IdOnly>,
+        }
+        let d: Found = self
+            .gql(
+                "query NotForMeList($me: Int!, $name: String!) {
+                   lists(where: {user_id: {_eq: $me}, name: {_eq: $name}},
+                         order_by: {id: asc}, limit: 1) { id }
+                 }",
+                json!({ "me": me, "name": self.not_for_me_list }),
+            )
+            .await?;
+        if let Some(l) = d.lists.first() {
+            return Ok(Some(l.id));
+        }
+        if !create {
+            return Ok(None);
+        }
+        #[derive(Deserialize)]
+        struct Created {
+            insert_list: Option<ListCreated>,
+        }
+        #[derive(Deserialize)]
+        struct ListCreated {
+            id: Option<i64>,
+            #[serde(default)]
+            errors: Option<Vec<String>>,
+        }
+        let d: Created = self
+            .gql(
+                "mutation CreateList($name: String!, $desc: String!, $privacy: Int!) {
+                   insert_list(object: {name: $name, description: $desc,
+                                        privacy_setting_id: $privacy}) { id errors }
+                 }",
+                json!({
+                    "name": self.not_for_me_list,
+                    "desc": "Books I've decided not to read. Maintained by Author Tracker.",
+                    "privacy": PRIVATE,
+                }),
+            )
+            .await?;
+        let created = d.insert_list.ok_or_else(|| {
+            Error::Api(format!(
+                "Hardcover did not create the “{}” list",
+                self.not_for_me_list
+            ))
+        })?;
+        match (created.id, created.errors.unwrap_or_default()) {
+            (_, errors) if !errors.is_empty() => Err(Error::Api(errors.join("; "))),
+            (Some(id), _) => Ok(Some(id)),
+            (None, _) => Err(Error::Api(format!(
+                "Hardcover did not create the “{}” list",
+                self.not_for_me_list
+            ))),
+        }
+    }
+
+    pub async fn add_to_list(&self, list_id: i64, book_id: i64) -> Result<()> {
+        #[derive(Deserialize)]
+        struct D {
+            insert_list_book: Option<IdMaybe>,
+        }
+        let d: D = self
+            .gql(
+                "mutation AddToList($l: Int!, $b: Int!) {
+                   insert_list_book(object: {list_id: $l, book_id: $b}) { id }
+                 }",
+                json!({ "l": list_id, "b": book_id }),
+            )
+            .await?;
+        match d.insert_list_book.and_then(|r| r.id) {
+            Some(_) => Ok(()),
+            None => Err(Error::Api(format!(
+                "Hardcover did not add the book to “{}”",
+                self.not_for_me_list
+            ))),
+        }
+    }
+
+    pub async fn remove_from_list(&self, list_book_id: i64) -> Result<()> {
+        #[derive(Deserialize)]
+        struct D {
+            delete_list_book: Option<IdMaybe>,
+        }
+        let d: D = self
+            .gql(
+                "mutation RemoveFromList($id: Int!) { delete_list_book(id: $id) { id } }",
+                json!({ "id": list_book_id }),
+            )
+            .await?;
+        match d.delete_list_book.and_then(|r| r.id) {
+            Some(_) => Ok(()),
+            None => Err(Error::Api(format!(
+                "Hardcover did not remove the book from “{}”",
+                self.not_for_me_list
+            ))),
+        }
+    }
+
     pub async fn remove_user_book(&self, user_book_id: i64) -> Result<()> {
         #[derive(Deserialize)]
         struct D {
@@ -601,6 +752,9 @@ const AUTHOR_FIELDS: &str = "id name slug books_count image { url }";
 
 const USER_BOOK_FIELDS: &str = "id book_id status_id rating has_review private_notes read_count";
 
+/// Your "Not for me" list's rows for `$ids`. Expects `$me`, `$ids`, `$list`.
+const LISTED_BOOKS: &str = "list_books(where: {book_id: {_in: $ids}, list: {user_id: {_eq: $me}, name: {_eq: $list}}}) { id book_id }";
+
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -612,6 +766,17 @@ fn truncate(s: &str, n: usize) -> String {
 #[derive(Deserialize)]
 struct IdOnly {
     id: i64,
+}
+
+#[derive(Deserialize)]
+struct IdMaybe {
+    id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct RawListBook {
+    id: i64,
+    book_id: i64,
 }
 
 #[derive(Deserialize, Default)]

@@ -5,7 +5,7 @@
 use chrono::{Datelike, NaiveDate};
 use maud::{DOCTYPE, Markup, html};
 
-use crate::hardcover::{AuthorSummary, Book, Status, UserBook};
+use crate::hardcover::{AuthorSummary, Book, Library, Status, UserBook};
 
 pub const HARDCOVER: &str = "https://hardcover.app";
 
@@ -60,6 +60,8 @@ pub fn error_page(message: &str) -> Markup {
 pub struct Row<'a> {
     pub book: &'a Book,
     pub entry: Option<&'a UserBook>,
+    /// On your "Not for me" list (or marked Ignored before the list).
+    pub not_for_me: bool,
     pub return_to: &'a str,
     pub today: NaiveDate,
     /// Author whose page this is; their name is left out of the byline.
@@ -73,7 +75,7 @@ pub fn book_row(row: &Row) -> Markup {
     let b = row.book;
     let status = row.entry.and_then(|e| e.status);
     let link = b.slug.as_ref().map(|s| format!("{HARDCOVER}/books/{s}"));
-    let dim = status == Some(Status::Ignored);
+    let dim = row.not_for_me;
     let others: Vec<&str> = b
         .authors
         .iter()
@@ -117,22 +119,21 @@ pub fn book_row(row: &Row) -> Markup {
             }
             form.actions method="post" action={"/books/" (b.id) "/status"} data-swap={"#book-" (b.id)} {
                 input type="hidden" name="return_to" value=(row.return_to);
-                (status_button("read", "Read", status == Some(Status::Read), false))
-                (status_button("want", "Want", status == Some(Status::WantToRead), true))
-                (status_button("ignore", "Not for me", status == Some(Status::Ignored), true))
+                (status_button("read", "Read", status == Some(Status::Read), None))
+                (status_button("want", "Want", status == Some(Status::WantToRead), Some("clear")))
+                (status_button("ignore", "Not for me", row.not_for_me, Some("unignore")))
             }
         }
     }
 }
 
-/// Pressing an active Want or Not-for-me button clears it. An active Read
-/// button does nothing: clearing would delete the reading history.
-fn status_button(action: &str, label: &str, active: bool, clearable: bool) -> Markup {
-    let value = if active && clearable { "clear" } else { action };
-    let title = if active && clearable {
-        Some(format!("Remove “{label}”"))
-    } else {
-        None
+/// Pressing an active Want or Not-for-me button sends its `clear` action.
+/// An active Read button does nothing: clearing would delete the reading
+/// history.
+fn status_button(action: &str, label: &str, active: bool, clear: Option<&str>) -> Markup {
+    let (value, title) = match clear {
+        Some(c) if active => (c, Some(format!("Remove “{label}”"))),
+        _ => (action, None),
     };
     html! {
         button type="submit" name="action" value=(value) class={"st st-" (action)}
@@ -256,8 +257,9 @@ fn follow_form(author_id: i64, following: bool, return_to: &str) -> Markup {
 pub struct AuthorView<'a> {
     pub author: &'a AuthorSummary,
     pub following: bool,
-    pub upcoming: Vec<(&'a Book, Option<&'a UserBook>)>,
-    pub published: Vec<(&'a Book, Option<&'a UserBook>)>,
+    pub upcoming: Vec<&'a Book>,
+    pub published: Vec<&'a Book>,
+    pub lib: &'a Library,
     pub hidden_obscure: usize,
     pub show_all: bool,
     pub return_to: &'a str,
@@ -266,10 +268,11 @@ pub struct AuthorView<'a> {
 
 pub fn author_page(v: &AuthorView) -> Markup {
     let a = v.author;
-    let row = |(b, e): &(&Book, Option<&UserBook>)| {
+    let row = |b: &&Book| {
         book_row(&Row {
             book: b,
-            entry: *e,
+            entry: v.lib.entry(b.id),
+            not_for_me: v.lib.not_for_me(b.id),
             return_to: v.return_to,
             today: v.today,
             page_author: Some(a.id),
@@ -341,6 +344,7 @@ pub fn upcoming_page(v: &UpcomingView) -> Markup {
         book_row(&Row {
             book: b,
             entry: *e,
+            not_for_me: false,
             return_to: "/",
             today: v.today,
             page_author: None,
@@ -393,6 +397,7 @@ fn day_badge(b: &Book) -> Markup {
     }
 }
 
+/// Rows here are never Not for me: the Upcoming page leaves those out.
 /// Groups books (already sorted by date) under month headings; books with
 /// only a year go under "<year> · date not announced" after that year's months.
 fn by_month<'a, T: Copy>(items: &'a [(&'a Book, T)]) -> Vec<(String, Vec<&'a (&'a Book, T)>)> {

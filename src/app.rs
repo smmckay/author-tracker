@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,13 +14,15 @@ use maud::Markup;
 use serde::Deserialize;
 
 use crate::catalog::Catalog;
-use crate::hardcover::{self, Book, Client, Status, UserBook};
+use crate::hardcover::{self, Book, Client, Library, Status};
 use crate::{ics, views};
 
 pub struct Config {
     pub api_url: String,
     pub token: String,
     pub catalog_ttl: Duration,
+    /// Name of your Hardcover list that holds "Not for me" books.
+    pub not_for_me_list: String,
 }
 
 pub struct AppState {
@@ -32,7 +34,7 @@ type Shared = Arc<AppState>;
 
 pub fn router(config: Config) -> Router {
     let state = Arc::new(AppState {
-        client: Client::new(config.api_url, &config.token),
+        client: Client::new(config.api_url, &config.token, &config.not_for_me_list),
         catalog: Catalog::new(config.catalog_ttl),
     });
     Router::new()
@@ -77,10 +79,6 @@ type AppResult<T> = Result<T, AppError>;
 
 fn today() -> NaiveDate {
     chrono::Local::now().date_naive()
-}
-
-fn index_entries(entries: Vec<UserBook>) -> HashMap<i64, UserBook> {
-    entries.into_iter().map(|e| (e.book_id, e)).collect()
 }
 
 /// Only redirect to local paths, so a crafted form can't send you elsewhere.
@@ -133,12 +131,15 @@ async fn upcoming(State(s): State<Shared>) -> AppResult<Markup> {
     books.sort_by_key(|b| views::upcoming_sort_key(b));
 
     let book_ids: Vec<i64> = books.iter().map(|b| b.id).collect();
-    let entries = index_entries(s.client.user_books(&book_ids).await?);
+    let lib = s.client.library(&book_ids).await?;
 
     let mut on_list = Vec::new();
     let mut unsorted = Vec::new();
     for b in books {
-        let e = entries.get(&b.id);
+        if lib.not_for_me(b.id) {
+            continue;
+        }
+        let e = lib.entry(b.id);
         match e.and_then(|e| e.status) {
             Some(Status::WantToRead | Status::CurrentlyReading | Status::Paused) => {
                 on_list.push((b, e))
@@ -198,7 +199,7 @@ async fn author(
     let catalog = s.catalog.books_for(&s.client, &[id]).await?;
     let books = catalog.get(&id).cloned().unwrap_or_default();
     let book_ids: Vec<i64> = books.iter().map(|b| b.id).collect();
-    let (author, following, entries) = s.client.author_page_state(id, &book_ids).await?;
+    let (author, following, lib) = s.client.author_page_state(id, &book_ids).await?;
     let Some(author) = author else {
         return Ok((
             StatusCode::NOT_FOUND,
@@ -206,7 +207,6 @@ async fn author(
         )
             .into_response());
     };
-    let entries = index_entries(entries);
     let today = today();
     let show_all = q.all.is_some();
 
@@ -214,16 +214,15 @@ async fn author(
     let mut published = Vec::new();
     let mut hidden_obscure = 0;
     for b in books.iter() {
-        let e = entries.get(&b.id);
         if b.is_upcoming(today) {
-            upcoming.push((b, e));
-        } else if !show_all && b.users_count == 0 && e.is_none() {
+            upcoming.push(b);
+        } else if !show_all && b.users_count == 0 && !lib.knows(b.id) {
             hidden_obscure += 1;
         } else {
-            published.push((b, e));
+            published.push(b);
         }
     }
-    upcoming.sort_by_key(|(b, _)| views::upcoming_sort_key(b));
+    upcoming.sort_by_key(|b| views::upcoming_sort_key(b));
 
     let return_to = if show_all {
         format!("/authors/{id}?all=1")
@@ -235,6 +234,7 @@ async fn author(
         following,
         upcoming,
         published,
+        lib: &lib,
         hidden_obscure,
         show_all,
         return_to: &return_to,
@@ -295,7 +295,8 @@ struct StatusForm {
     return_to: Option<String>,
 }
 
-/// Sets a book's status in Hardcover, then reads the entry back so the row
+/// Sets a book's status or "Not for me" list membership in Hardcover, then
+/// reads both back so the row
 /// shows what Hardcover actually holds (a write reported as failed can
 /// still have landed, and the entry may have changed elsewhere).
 async fn set_status(
@@ -323,13 +324,14 @@ async fn set_status(
             .await?
             .ok_or_else(|| hardcover::Error::Api("book not found".into()))?,
     };
-    let entry = s.client.user_book_for(book_id).await?;
+    let lib = s.client.library(&[book_id]).await?;
     let page_author =
         author_from_return(&return_to).filter(|a| book.authors.iter().any(|x| x.id == *a));
     let error = outcome.err();
     let row = views::book_row(&views::Row {
         book: &book,
-        entry: entry.as_ref(),
+        entry: lib.entry(book_id),
+        not_for_me: lib.not_for_me(book_id),
         return_to: &return_to,
         today: today(),
         page_author,
@@ -351,36 +353,96 @@ fn author_from_return(path: &str) -> Option<i64> {
         .ok()
 }
 
+const KEEPS_HISTORY: &str = "Not removed: this book has a rating, review, notes or reading history in \
+     Hardcover, and removing it there would delete them. Change it on Hardcover instead.";
+
+/// Actions: `read` and `want` set a status and take the book off the "Not
+/// for me" list; `ignore` puts it on the list and drops a plain Want entry;
+/// `clear` removes a Want entry; `unignore` takes it off the list (and
+/// clears an Ignored status set before the list was used).
 async fn apply_status(client: &Client, book_id: i64, action: &str) -> Result<(), String> {
-    let wanted = match action {
-        "read" => Some(Status::Read),
-        "want" => Some(Status::WantToRead),
-        "ignore" => Some(Status::Ignored),
-        "clear" => None,
-        _ => return Err(format!("Unknown action “{action}”.")),
-    };
-    let current = client
-        .user_book_for(book_id)
+    if !matches!(action, "read" | "want" | "ignore" | "clear" | "unignore") {
+        return Err(format!("Unknown action “{action}”."));
+    }
+    let lib = client
+        .library(&[book_id])
         .await
         .map_err(|e| e.to_string())?;
-    let result = match (current, wanted) {
-        (Some(e), Some(w)) if e.status == Some(w) => Ok(()),
-        (Some(e), Some(w)) => client.set_user_book_status(e.id, w).await,
-        (None, Some(w)) => client.add_user_book(book_id, w).await,
-        (None, None) => Ok(()),
-        (Some(e), None) => {
-            let removable = matches!(e.status, Some(Status::WantToRead | Status::Ignored));
-            if !removable || e.has_user_data {
-                return Err(
-                    "Not removed: this book has a rating, review, notes or reading history in \
-                     Hardcover, and removing it there would delete them. Change it on Hardcover instead."
-                        .into(),
-                );
-            }
-            client.remove_user_book(e.id).await
-        }
+    apply(client, &lib, book_id, action)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Removes the library entry, unless it holds data that would be lost or
+/// its status is not one this app sets and clears.
+async fn remove_entry(client: &Client, lib: &Library, book_id: i64) -> Result<(), String> {
+    let Some(e) = lib.entry(book_id) else {
+        return Ok(());
     };
-    result.map_err(|e| e.to_string())
+    if !matches!(e.status, Some(Status::WantToRead | Status::Ignored)) || e.has_user_data {
+        return Err(KEEPS_HISTORY.into());
+    }
+    client
+        .remove_user_book(e.id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn apply(client: &Client, lib: &Library, book_id: i64, action: &str) -> Result<(), String> {
+    let err = |e: hardcover::Error| e.to_string();
+    let entry = lib.entry(book_id);
+    let listed = lib.listed.get(&book_id).copied();
+    match action {
+        "read" | "want" => {
+            let wanted = if action == "read" {
+                Status::Read
+            } else {
+                Status::WantToRead
+            };
+            match entry {
+                Some(e) if e.status == Some(wanted) => {}
+                Some(e) => client
+                    .set_user_book_status(e.id, wanted)
+                    .await
+                    .map_err(err)?,
+                None => client.add_user_book(book_id, wanted).await.map_err(err)?,
+            }
+            if let Some(id) = listed {
+                client.remove_from_list(id).await.map_err(err)?;
+            }
+            Ok(())
+        }
+        "ignore" => {
+            if listed.is_none() {
+                let list = client.not_for_me_list_id(true).await.map_err(err)?;
+                let list = list.ok_or("Hardcover did not create the list")?;
+                client.add_to_list(list, book_id).await.map_err(err)?;
+            }
+            // A plain Want (or old Ignored) entry would contradict the list.
+            // Anything carrying history stays; Hardcover keeps both.
+            match entry {
+                Some(e)
+                    if matches!(e.status, Some(Status::WantToRead | Status::Ignored))
+                        && !e.has_user_data =>
+                {
+                    client.remove_user_book(e.id).await.map_err(err)
+                }
+                _ => Ok(()),
+            }
+        }
+        "unignore" => {
+            if let Some(id) = listed {
+                client.remove_from_list(id).await.map_err(err)?;
+            }
+            match entry {
+                Some(e) if e.status == Some(Status::Ignored) => {
+                    remove_entry(client, lib, book_id).await
+                }
+                _ => Ok(()),
+            }
+        }
+        _ => remove_entry(client, lib, book_id).await,
+    }
 }
 
 async fn calendar(State(s): State<Shared>) -> AppResult<Response> {
@@ -396,11 +458,12 @@ async fn calendar(State(s): State<Shared>) -> AppResult<Response> {
         .filter(|b| b.release_date.is_some_and(|d| d >= today) && seen.insert(b.id))
         .collect();
     let book_ids: Vec<i64> = books.iter().map(|b| b.id).collect();
-    let entries = index_entries(s.client.user_books(&book_ids).await?);
+    let lib = s.client.library(&book_ids).await?;
     let wanted: Vec<&Book> = books
         .into_iter()
+        .filter(|b| !lib.not_for_me(b.id))
         .filter(|b| {
-            entries.get(&b.id).and_then(|e| e.status).is_some_and(|st| {
+            lib.entry(b.id).and_then(|e| e.status).is_some_and(|st| {
                 matches!(
                     st,
                     Status::WantToRead | Status::CurrentlyReading | Status::Paused
