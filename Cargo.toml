@@ -2,6 +2,7 @@
 name = "author-tracker"
 version = "0.1.0"
 edition = "2024"
+description = "Follow authors and track their books on Hardcover"
 
 [dependencies]
 axum = "0.8"
