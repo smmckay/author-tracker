@@ -112,7 +112,7 @@ button.st[aria-pressed="true"] { color: var(--accent-fg); }
 button.st-read[aria-pressed="true"] { background: var(--read); border-color: var(--read); }
 button.st-want[aria-pressed="true"] { background: var(--want); border-color: var(--want); }
 button.st-ignore[aria-pressed="true"] { background: var(--ignore); border-color: var(--ignore); }
-li.book.busy form.actions { opacity: .5; pointer-events: none; }
+li.book.busy form.actions, form.follow.busy button { opacity: .5; pointer-events: none; }
 
 .foot { margin-top: 24px; display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; color: var(--muted); font-size: .9rem; }
 

@@ -275,25 +275,45 @@ struct ReturnForm {
 async fn follow(
     State(s): State<Shared>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     Form(f): Form<ReturnForm>,
-) -> AppResult<Redirect> {
-    s.client.follow_author(id).await?;
-    Ok(Redirect::to(&safe_return(
-        f.return_to.as_deref(),
-        &format!("/authors/{id}"),
-    )))
+) -> Response {
+    let result = s.client.follow_author(id).await;
+    follow_reply(id, true, result, &headers, f.return_to.as_deref())
 }
 
 async fn unfollow(
     State(s): State<Shared>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
     Form(f): Form<ReturnForm>,
-) -> AppResult<Redirect> {
-    s.client.unfollow_author(id).await?;
-    Ok(Redirect::to(&safe_return(
-        f.return_to.as_deref(),
-        &format!("/authors/{id}"),
-    )))
+) -> Response {
+    let result = s.client.unfollow_author(id).await;
+    follow_reply(id, false, result, &headers, f.return_to.as_deref())
+}
+
+/// For an in-place update, the new button, drawn from the write's own
+/// success: reading follows straight back can return the old state for a
+/// moment after Hardcover accepts the write. Without the script, a
+/// redirect back.
+fn follow_reply(
+    author_id: i64,
+    following: bool,
+    result: hardcover::Result<()>,
+    headers: &HeaderMap,
+    return_to: Option<&str>,
+) -> Response {
+    let return_to = safe_return(return_to, &format!("/authors/{author_id}"));
+    match (result, headers.get("x-requested-with").is_some()) {
+        (Ok(()), true) => (
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            views::follow_form(author_id, following, &return_to).into_string(),
+        )
+            .into_response(),
+        (Ok(()), false) => Redirect::to(&return_to).into_response(),
+        (Err(e), true) => plain_error(&e),
+        (Err(e), false) => AppError(e).into_response(),
+    }
 }
 
 async fn refresh_author(

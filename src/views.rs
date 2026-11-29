@@ -238,15 +238,19 @@ pub fn search_page(q: &str, results: &[(AuthorSummary, bool)], return_to: &str) 
     )
 }
 
-fn follow_form(author_id: i64, following: bool, return_to: &str) -> Markup {
+/// The Follow / Following button. With the script, pressing it swaps in
+/// the button the server sends back, so the page isn't reloaded.
+pub fn follow_form(author_id: i64, following: bool, return_to: &str) -> Markup {
+    let id = format!("follow-{author_id}");
+    let swap = format!("#{id}");
     html! {
         @if following {
-            form.follow method="post" action={"/authors/" (author_id) "/unfollow"} {
+            form.follow id=(id) data-swap=(swap) method="post" action={"/authors/" (author_id) "/unfollow"} {
                 input type="hidden" name="return_to" value=(return_to);
                 button type="submit" aria-pressed="true" title="Unfollow" { "Following" }
             }
         } @else {
-            form.follow method="post" action={"/authors/" (author_id) "/follow"} {
+            form.follow id=(id) data-swap=(swap) method="post" action={"/authors/" (author_id) "/follow"} {
                 input type="hidden" name="return_to" value=(return_to);
                 button type="submit" aria-pressed="false" { "Follow" }
             }

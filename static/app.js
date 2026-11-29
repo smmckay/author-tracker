@@ -1,4 +1,4 @@
-// Progressive enhancement: status buttons update their own row in place.
+// Progressive enhancement: status and follow buttons update in place.
 // Without this script the same forms post normally and the page reloads.
 document.addEventListener("submit", async (event) => {
   const form = event.target;
@@ -26,7 +26,13 @@ document.addEventListener("submit", async (event) => {
     // Only a successful reply is a row; errors come back as plain text.
     if (response.ok && type.startsWith("text/html")) {
       target.outerHTML = text;
-      document.querySelector(selector)?.querySelector("button[aria-pressed='true']")?.focus();
+      // Keep keyboard focus: a follow form has one button; a book row
+      // focuses the status that's now on.
+      const swapped = document.querySelector(selector);
+      const button = swapped?.matches("form")
+        ? swapped.querySelector("button")
+        : swapped?.querySelector("button[aria-pressed='true']");
+      button?.focus();
       return;
     }
     showError(target, type.startsWith("text/plain") && text ? text : `Couldn't save that (HTTP ${response.status}).`);
@@ -43,7 +49,7 @@ function showError(row, message) {
     note = document.createElement("p");
     note.className = "row-error";
     note.setAttribute("role", "alert");
-    row.querySelector(".info")?.appendChild(note);
+    (row.querySelector(".info") || row).appendChild(note);
   }
   note.textContent = message;
 }

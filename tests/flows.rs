@@ -476,12 +476,75 @@ async fn follow_search_and_unfollow() {
         .await;
     assert_eq!(code, 303);
     assert_eq!(loc.as_deref(), Some("/search?q=cora"));
+    let (_, html) = h.get("/search?q=cora").await;
+    assert!(
+        html.contains(">Following<"),
+        "search shows the follow: {html}"
+    );
     let (_, html) = h.get("/authors").await;
     assert!(html.contains("Cora Vale"));
     h.post("/authors/3/unfollow", &[("return_to", "/authors")], false)
         .await;
     let (_, html) = h.get("/authors").await;
     assert!(!html.contains("Cora Vale"));
+}
+
+#[tokio::test]
+async fn follow_buttons_update_in_place_without_reading_back() {
+    let h = start("test-token").await;
+    let (_, html) = h.get("/search?q=cora").await;
+    assert!(html.contains(r##"data-swap="#follow-3""##), "{html}");
+    h.take_units();
+
+    let (code, frag, _) = h
+        .post(
+            "/authors/3/follow",
+            &[("return_to", "/search?q=cora")],
+            true,
+        )
+        .await;
+    assert_eq!(code, 200);
+    assert!(
+        frag.starts_with(r#"<form class="follow" id="follow-3""#),
+        "{frag}"
+    );
+    assert!(frag.contains(">Following<"), "{frag}");
+    assert!(frag.contains("/authors/3/unfollow"), "{frag}");
+    assert_eq!(
+        h.take_units(),
+        1,
+        "just the write: no re-search, no read-back"
+    );
+    assert!(h.mock.lock().unwrap().follows.contains(&3));
+
+    let (_, frag, _) = h
+        .post(
+            "/authors/3/unfollow",
+            &[("return_to", "/search?q=cora")],
+            true,
+        )
+        .await;
+    assert!(frag.contains(">Follow<"), "{frag}");
+    assert!(!h.mock.lock().unwrap().follows.contains(&3));
+
+    // A failed follow answers in plain text for the script to show.
+    h.mock.lock().unwrap().fail_with = Some((502, serde_json::json!({"message": "down"})));
+    let r = h
+        .http
+        .post(format!("{}/authors/3/follow", h.base))
+        .header("sec-fetch-site", "same-origin")
+        .header("x-requested-with", "fetch")
+        .form(&[("return_to", "/search?q=cora")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 502);
+    assert!(
+        r.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
 }
 
 #[tokio::test]
