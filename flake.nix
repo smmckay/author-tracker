@@ -45,6 +45,9 @@
             crates.author-tracker.crane.args = {
               # The integration tests bind 127.0.0.1 for the app and the mock Hardcover API.
               __darwinAllowLocalNetworking = true;
+              # The Linux build sandbox has no system CA bundle, and the
+              # tests' reqwest clients refuse to start without one.
+              SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               meta.mainProgram = "author-tracker";
             };
           };
