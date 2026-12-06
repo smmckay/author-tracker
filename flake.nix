@@ -21,6 +21,8 @@
         "aarch64-darwin"
       ];
 
+      flake.nixosModules.default = import ./nix/module.nix { inherit (inputs) self; };
+
       perSystem =
         {
           config,

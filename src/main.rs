@@ -17,8 +17,11 @@ async fn main() {
         )
         .init();
 
-    let token = std::env::var("HARDCOVER_TOKEN").unwrap_or_else(|_| {
-        eprintln!("Set HARDCOVER_TOKEN to a Hardcover API token (hardcover.app/account/api).");
+    let token = env_secret("HARDCOVER_TOKEN").unwrap_or_else(|| {
+        eprintln!(
+            "Set HARDCOVER_TOKEN to a Hardcover API token (hardcover.app/account/api), \
+             or HARDCOVER_TOKEN_FILE to a file holding one."
+        );
         std::process::exit(2);
     });
     let port: u16 = std::env::var("PORT")
@@ -110,9 +113,7 @@ async fn join_tailnet() -> Device {
             std::process::exit(2);
         });
     }
-    let auth_key = std::env::var("TS_AUTH_KEY")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
+    let auth_key = env_secret("TS_AUTH_KEY");
 
     let dev = Device::new(&config, auth_key).await.unwrap_or_else(|e| {
         eprintln!("Could not start Tailscale: {e}");
@@ -141,4 +142,90 @@ async fn join_tailnet() -> Device {
         }
     }
     dev
+}
+
+/// Reads secret `name` from the environment: from the file named by `{name}_FILE`, or else from
+/// `name` itself. Files keep secrets out of the environment, for example with systemd's
+/// `LoadCredential`. Exits if the file can't be read or both are set.
+fn env_secret(name: &str) -> Option<String> {
+    secret(
+        name,
+        |k| std::env::var(k).ok(),
+        |p| std::fs::read_to_string(p),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    })
+}
+
+fn secret(
+    name: &str,
+    var: impl Fn(&str) -> Option<String>,
+    read: impl Fn(&str) -> std::io::Result<String>,
+) -> Result<Option<String>, String> {
+    let file_var = format!("{name}_FILE");
+    let set = |k: &str| var(k).filter(|v| !v.trim().is_empty());
+    match (set(&file_var), set(name)) {
+        (Some(_), Some(_)) => Err(format!("Set {name} or {file_var}, not both.")),
+        (Some(path), None) => {
+            let v = read(&path).map_err(|e| format!("Could not read {file_var} ({path}): {e}"))?;
+            Ok(Some(v.trim().to_owned()).filter(|v| !v.is_empty()))
+        }
+        (None, v) => Ok(v.map(|v| v.trim().to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::secret;
+    use std::io::{Error, ErrorKind};
+
+    fn run(vars: &[(&str, &str)], file: Option<&str>) -> Result<Option<String>, String> {
+        secret(
+            "TOKEN",
+            |k| {
+                vars.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            },
+            |_| {
+                file.map(str::to_owned)
+                    .ok_or_else(|| Error::from(ErrorKind::NotFound))
+            },
+        )
+    }
+
+    #[test]
+    fn plain_variable() {
+        assert_eq!(run(&[("TOKEN", "abc")], None), Ok(Some("abc".into())));
+    }
+
+    #[test]
+    fn file_contents_trimmed() {
+        let got = run(&[("TOKEN_FILE", "/run/creds/t")], Some("abc\n"));
+        assert_eq!(got, Ok(Some("abc".into())));
+    }
+
+    #[test]
+    fn empty_counts_as_unset() {
+        assert_eq!(run(&[("TOKEN", "")], None), Ok(None));
+        let got = run(&[("TOKEN", " "), ("TOKEN_FILE", "/f")], Some("abc"));
+        assert_eq!(got, Ok(Some("abc".into())));
+        assert_eq!(run(&[("TOKEN_FILE", "/f")], Some("\n")), Ok(None));
+    }
+
+    #[test]
+    fn both_set_is_an_error() {
+        assert!(run(&[("TOKEN", "a"), ("TOKEN_FILE", "/f")], Some("b")).is_err());
+    }
+
+    #[test]
+    fn unreadable_file_is_an_error() {
+        let err = run(&[("TOKEN_FILE", "/missing")], None).unwrap_err();
+        assert!(
+            err.contains("TOKEN_FILE") && err.contains("/missing"),
+            "{err}"
+        );
+    }
 }

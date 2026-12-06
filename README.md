@@ -40,7 +40,9 @@ doesn't need the Tailscale client installed.
 | Variable | Default | |
 |---|---|---|
 | `HARDCOVER_TOKEN` | (required) | With or without the `Bearer ` prefix |
+| `HARDCOVER_TOKEN_FILE` | (none) | File holding the token, in place of `HARDCOVER_TOKEN` |
 | `TS_AUTH_KEY` | (none) | Tailscale auth key. Only needed until the node has joined |
+| `TS_AUTH_KEY_FILE` | (none) | File holding the auth key, in place of `TS_AUTH_KEY` |
 | `TS_STATE_FILE` | `tailscale-state.json` | The node's keys. Created if missing. Keep it private |
 | `TS_HOSTNAME` | `author-tracker` | Machine name on the tailnet |
 | `TS_CONTROL_URL` | Tailscale's | For a self-hosted control server, such as Headscale |
@@ -66,11 +68,55 @@ Example systemd unit:
 [Service]
 ExecStart=/opt/author-tracker/author-tracker
 Environment=TS_STATE_FILE=/var/lib/author-tracker/tailscale-state.json
-EnvironmentFile=/etc/author-tracker.env   # HARDCOVER_TOKEN=..., TS_AUTH_KEY=... for the first start
+# Root-only files. systemd hands them to the service as credentials.
+LoadCredential=hardcover-token:/etc/author-tracker/hardcover-token
+Environment=HARDCOVER_TOKEN_FILE=%d/hardcover-token
+# Only needed for the first start:
+LoadCredential=tailscale-auth-key:/etc/author-tracker/tailscale-auth-key
+Environment=TS_AUTH_KEY_FILE=%d/tailscale-auth-key
 DynamicUser=yes
 StateDirectory=author-tracker
 Restart=on-failure
 ```
+
+### NixOS
+
+The flake provides a NixOS module that runs the app as a hardened systemd service:
+
+```nix
+{
+  inputs.author-tracker.url = "github:smmckay/author-tracker";
+
+  outputs = { nixpkgs, author-tracker, ... }: {
+    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
+      modules = [
+        author-tracker.nixosModules.default
+        {
+          services.author-tracker = {
+            enable = true;
+            # Files that exist only at runtime, such as sops-nix or agenix secrets.
+            # They can stay readable only by root.
+            hardcoverTokenFile = "/run/secrets/hardcover-token";
+            # Only needed for the first start:
+            tailscaleAuthKeyFile = "/run/secrets/tailscale-auth-key";
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+The two secret files reach the service as systemd credentials, so they never enter the Nix store
+or the service's environment. `environmentFile` is the alternative: a file of `NAME=value` lines,
+such as `HARDCOVER_TOKEN=...`.
+
+Other options, with their defaults: `hostname` (`"author-tracker"`), `port` (`80`),
+`controlUrl`, `catalogTtl` (`21600`), `notForMeList` (`"Not for me"`), `hardcoverBurst` (`10`),
+`logFilter`, `extraEnvironment` and `package`. The node's Tailscale state is kept in
+`/var/lib/author-tracker`. Without an auth key, find the login link with
+`journalctl -u author-tracker`. The host's firewall needs no change, because the app listens only
+inside the tailnet.
 
 ## Pages
 
