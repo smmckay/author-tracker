@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Also runs on main, only so that main saves the Rust cache: a PR can restore
+  # caches from main, but not from other PRs.
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      # Installs the toolchain and components named in rust-toolchain.toml.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      # Caches ~/.cargo and target/, keyed on the toolchain and Cargo.lock.
+      # Only main saves, so PR caches don't crowd main's out of the 10 GB quota.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --all-targets --locked
+
+  # Each architecture is built natively by Nix on its own runner and pushed
+  # under an arch-suffixed tag; the manifest job then joins them.
+  image:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+      actions: write # lets cache-nix-action purge superseded caches
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          # Keep build-time dependencies (toolchain, crane's cargo-deps build)
+          # alive through the GC that runs before the cache is saved.
+          extra_nix_config: |
+            keep-outputs = true
+            keep-env-derivations = true
+      # Caches /nix/store. The key changes only when the toolchain, nixpkgs or
+      # crate dependencies do, so an ordinary merge restores it and saves nothing.
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ matrix.arch }}-${{ hashFiles('**/*.nix', 'flake.lock', 'Cargo.lock', 'rust-toolchain.toml') }}
+          restore-prefixes-first-match: nix-${{ matrix.arch }}-
+          gc-max-store-size-linux: 4G
+          purge: true
+          purge-prefixes: nix-${{ matrix.arch }}-
+          purge-created: 0
+          purge-primary-key: never
+      - name: Build image
+        run: nix build -L .#docker
+      - name: Push image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          nix run --inputs-from . nixpkgs#skopeo -- copy \
+            --dest-creds "${{ github.actor }}:$GHCR_TOKEN" \
+            docker-archive:result \
+            "docker://$IMAGE:sha-${GITHUB_SHA::7}-${{ matrix.arch }}"
+
+  manifest:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create multi-arch manifest
+        run: |
+          sha="sha-${GITHUB_SHA::7}"
+          docker buildx imagetools create \
+            -t "$IMAGE:latest" \
+            -t "$IMAGE:$sha" \
+            "$IMAGE:$sha-amd64" \
+            "$IMAGE:$sha-arm64"
+          docker buildx imagetools inspect "$IMAGE:$sha"
