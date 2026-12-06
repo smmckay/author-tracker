@@ -2,3 +2,4 @@
 /result
 /result-*
 /.env
+/tailscale-state.json

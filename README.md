@@ -23,32 +23,52 @@ Hardcover is the only store. The app saves nothing to disk.
 
    ```sh
    cargo build --release
-   HARDCOVER_TOKEN=... BIND_ADDR=127.0.0.1:3000 ./target/release/author-tracker
+   HARDCOVER_TOKEN=... ./target/release/author-tracker
    ```
+
+3. The app joins your [Tailscale](https://tailscale.com) tailnet as its own machine, named
+   `author-tracker`, using [tailscale-rs](https://github.com/tailscale/tailscale-rs). The first
+   time, it logs a `login.tailscale.com` link: open it to add the machine to your tailnet. Or set
+   `TS_AUTH_KEY` to an [auth key](https://login.tailscale.com/admin/settings/keys) and it joins on
+   its own. The machine's identity is saved in `TS_STATE_FILE`, so later starts need neither.
+4. Open `http://author-tracker/` from any device on the tailnet (MagicDNS), or the tailnet IP the
+   app logs at startup.
+
+The app listens only inside the tailnet. It opens no port on the host's own network, and the host
+doesn't need the Tailscale client installed.
 
 | Variable | Default | |
 |---|---|---|
 | `HARDCOVER_TOKEN` | (required) | With or without the `Bearer ` prefix |
-| `BIND_ADDR` | `127.0.0.1:3000` | |
+| `TS_AUTH_KEY` | (none) | Tailscale auth key. Only needed until the node has joined |
+| `TS_STATE_FILE` | `tailscale-state.json` | The node's keys. Created if missing. Keep it private |
+| `TS_HOSTNAME` | `author-tracker` | Machine name on the tailnet |
+| `TS_CONTROL_URL` | Tailscale's | For a self-hosted control server, such as Headscale |
+| `PORT` | `80` | Port on the app's tailnet address |
 | `CATALOG_TTL_SECS` | `21600` (6 h) | How long each author's book list is cached |
 | `NOT_FOR_ME_LIST` | `Not for me` | Name of the Hardcover list that holds Not-for-me books |
 | `HARDCOVER_BURST` | `10` | Your plan's burst limit (15 on Supporter) |
 | `HARDCOVER_API_URL` | Hardcover's endpoint | For the mock server |
 | `RUST_LOG` | `author_tracker=info,tower_http=info` | |
 
-**Put it behind authentication.** The app has no login, and anyone who can reach it can change
-your Hardcover library with your token. Keep it on a private network or VPN, or behind a reverse
-proxy that does auth. It does reject cross-site form posts, so another website you visit can't
-submit its buttons.
+**Limit who can reach it.** The app has no login, and anyone who can reach it can change your
+Hardcover library with your token. On a shared tailnet, use your
+[access controls](https://tailscale.com/kb/1018/acls) to allow only your own devices to reach the
+`author-tracker` machine. The app also rejects cross-site form posts, so another website you visit
+can't submit its buttons.
+
+tailscale-rs is early software. Expect more bugs and missing features than in the regular
+Tailscale client, and connections that go through Tailscale's relays more often than they need to.
 
 Example systemd unit:
 
 ```ini
 [Service]
 ExecStart=/opt/author-tracker/author-tracker
-Environment=BIND_ADDR=127.0.0.1:3000
-EnvironmentFile=/etc/author-tracker.env   # HARDCOVER_TOKEN=...
+Environment=TS_STATE_FILE=/var/lib/author-tracker/tailscale-state.json
+EnvironmentFile=/etc/author-tracker.env   # HARDCOVER_TOKEN=..., TS_AUTH_KEY=... for the first start
 DynamicUser=yes
+StateDirectory=author-tracker
 Restart=on-failure
 ```
 
@@ -121,14 +141,18 @@ once.
 ```sh
 cargo test                                  # unit tests + end-to-end tests against a mock API
 cargo run --example mock_hardcover          # fake Hardcover on :4000 with sample data
-HARDCOVER_API_URL=http://127.0.0.1:4000/ HARDCOVER_TOKEN=test-token cargo run
+HARDCOVER_API_URL=http://127.0.0.1:4000/ HARDCOVER_TOKEN=test-token TS_HOSTNAME=author-tracker-dev cargo run
 ```
+
+`cargo run` joins your tailnet too, so open the dev copy at `http://author-tracker-dev/`. The tests
+don't use Tailscale: they serve the router on `127.0.0.1`.
 
 Layout:
 
 - `src/hardcover.rs`: GraphQL client and every query/mutation.
 - `src/catalog.rs`: the catalog cache (books, author names and photos).
 - `src/ratelimit.rs`: request costs and the local copy of Hardcover's rate-limit bucket.
+- `src/main.rs`: settings, joining the tailnet and serving on it.
 - `src/app.rs`: routes and handlers.
 - `src/views.rs`: HTML via [maud](https://maud.lambda.xyz), server-rendered.
 - `src/ics.rs`: the calendar feed.

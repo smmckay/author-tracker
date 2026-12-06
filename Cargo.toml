@@ -11,6 +11,7 @@ maud = { version = "0.27.0", features = ["axum"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tailscale = { version = "0.7", features = ["axum"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["trace", "compression-gzip"] }
