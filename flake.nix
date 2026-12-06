@@ -49,7 +49,28 @@
             };
           };
 
-          packages.default = self'.packages.author-tracker;
+          packages = {
+            default = self'.packages.author-tracker;
+          }
+          // lib.optionalAttrs pkgs.stdenv.isLinux {
+            # OCI image for this system's architecture. CI builds it on an amd64
+            # and an arm64 runner and joins the two into one multi-arch tag.
+            docker = pkgs.dockerTools.buildLayeredImage {
+              name = "author-tracker";
+              tag = "latest";
+              # rustls-platform-verifier reads the system CA bundle.
+              contents = [ pkgs.cacert ];
+              config = {
+                Entrypoint = [ (lib.getExe self'.packages.author-tracker) ];
+                Env = [
+                  "BIND_ADDR=0.0.0.0:3000"
+                  "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+                ];
+                ExposedPorts."3000/tcp" = { };
+                User = "65534:65534";
+              };
+            };
+          };
 
           # `nix run` loads ./.env (or $ENV_FILE) at run time, so the token never
           # enters the Nix store. Variables already set in the environment win.
